@@ -6,12 +6,9 @@ from pathlib import Path
 import joblib
 import numpy as np
 import pandas as pd
-from sklearn.base import clone
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
-from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
 from sklearn.impute import SimpleImputer
-from sklearn.linear_model import ElasticNet, HuberRegressor, Ridge
 from sklearn.metrics import (
     adjusted_rand_score,
     calinski_harabasz_score,
@@ -24,6 +21,7 @@ from sklearn.metrics import (
 )
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
+from sklearn.tree import DecisionTreeRegressor, export_text
 
 from .model import LOCAL_TZ, POLLUTANTS, dominant_pollutant, hourly_aqi, load_observations, nowcast
 
@@ -165,44 +163,39 @@ def purged_expanding_folds(
     return folds
 
 
-def _candidate_models() -> dict:
-    return {
-        "persistence": None,
-        "ridge": make_pipeline(
+def _decision_tree_grid() -> list[dict]:
+    """Hyperparameter grid strictly for DecisionTreeRegressor tuning."""
+    return [
+        {
+            "use_imputer": use_imp,
+            "criterion": crit,
+            "max_depth": depth,
+            "min_samples_leaf": leaf,
+        }
+        for use_imp in (False, True)
+        for crit in ("absolute_error", "squared_error")
+        for depth in (3, 5, 7)
+        for leaf in (15, 30)
+    ]
+
+
+def _build_decision_tree(config: dict):
+    tree = DecisionTreeRegressor(
+        criterion=config["criterion"],
+        max_depth=config["max_depth"],
+        min_samples_leaf=config["min_samples_leaf"],
+        random_state=42,
+    )
+    if config["use_imputer"]:
+        return make_pipeline(
             SimpleImputer(strategy="median", keep_empty_features=True),
-            StandardScaler(),
-            Ridge(alpha=500.0),
-        ),
-        "elastic": make_pipeline(
-            SimpleImputer(strategy="median", keep_empty_features=True),
-            StandardScaler(),
-            ElasticNet(alpha=0.5, l1_ratio=0.3, max_iter=3000),
-        ),
-        "huber": make_pipeline(
-            SimpleImputer(strategy="median", keep_empty_features=True),
-            StandardScaler(),
-            HuberRegressor(alpha=20.0, max_iter=500),
-        ),
-        "random_forest": make_pipeline(
-            SimpleImputer(strategy="median", keep_empty_features=True),
-            RandomForestRegressor(
-                n_estimators=150,
-                max_depth=10,
-                min_samples_leaf=10,
-                random_state=42,
-                n_jobs=1,
-            ),
-        ),
-        "hist_gb": HistGradientBoostingRegressor(
-            loss="absolute_error",
-            max_iter=150,
-            learning_rate=0.04,
-            max_leaf_nodes=23,
-            min_samples_leaf=30,
-            l2_regularization=2.0,
-            random_state=42,
-        ),
-    }
+            tree,
+        )
+    return tree
+
+
+def _extract_tree(model):
+    return model.steps[-1][1] if hasattr(model, "steps") else model
 
 
 def _conformal_quantiles(residuals: np.ndarray, alpha: float = CONFORMAL_ALPHA) -> tuple[float, float, float]:
@@ -307,24 +300,22 @@ def train_forecast(hourly: pd.DataFrame, target: str) -> dict:
     if not folds:
         raise ValueError("Insufficient observations to construct purged CV folds")
 
-    candidates = _candidate_models()
-    cv_summary = {}
-    cv_folds_report = {}
-    oof_residuals = {}
-    oof_y_by_model = {}
-    oof_pred_by_model = {}
+    # Only DecisionTreeRegressor is trained; hyperparameters are tuned on purged CV.
+    tuning_results = []
+    best_cfg = None
+    best_key = None
+    best_fold_rows = None
+    best_oof_y = None
+    best_oof_p = None
+    best_cv_summary = None
 
-    for name, template in candidates.items():
+    for cfg in _decision_tree_grid():
         fold_rows = []
         y_parts, p_parts = [], []
         for fold_idx, (tr_m, va_m) in enumerate(folds, start=1):
-            if template is None:
-                pred = b_dev.iloc[va_m].to_numpy()
-            else:
-                mdl = clone(template)
-                mdl.fit(x_dev.iloc[tr_m], y_dev.iloc[tr_m])
-                pred = mdl.predict(x_dev.iloc[va_m])
-            pred = np.clip(pred, 0.0, cap)
+            mdl = _build_decision_tree(cfg)
+            mdl.fit(x_dev.iloc[tr_m], y_dev.iloc[tr_m])
+            pred = np.clip(mdl.predict(x_dev.iloc[va_m]), 0.0, cap)
             y_va = y_dev.iloc[va_m].to_numpy()
             b_va = b_dev.iloc[va_m].to_numpy()
             p_mae = float(mean_absolute_error(y_va, b_va))
@@ -344,42 +335,44 @@ def train_forecast(hourly: pd.DataFrame, target: str) -> dict:
 
         all_y = np.concatenate(y_parts)
         all_p = np.concatenate(p_parts)
-        oof_y_by_model[name] = all_y
-        oof_pred_by_model[name] = all_p
-        oof_residuals[name] = all_y - all_p
-        cv_folds_report[name] = fold_rows
-        pers_oof_mae = float(mean_absolute_error(oof_y_by_model["persistence"], oof_pred_by_model["persistence"]))
+        all_b = np.concatenate([b_dev.iloc[va_m].to_numpy() for _, va_m in folds])
+        pers_oof_mae = float(mean_absolute_error(all_y, all_b))
         agg = metrics(all_y, all_p, target, persistence_mae=pers_oof_mae)
         agg["cv_mae_mean"] = float(np.mean([r["mae"] for r in fold_rows]))
         agg["cv_mae_std"] = float(np.std([r["mae"] for r in fold_rows]))
         agg["cv_rmse_mean"] = float(np.mean([r["rmse"] for r in fold_rows]))
-        cv_summary[name] = agg
 
-    # Strict model selection on purged CV ONLY (never peeking at held-out Test).
-    best = min(
-        cv_summary,
-        key=lambda name: (cv_summary[name]["cv_mae_mean"], cv_summary[name]["cv_rmse_mean"]),
-    )
+        tuning_results.append({
+            **cfg,
+            "cv_mae_mean": agg["cv_mae_mean"],
+            "cv_mae_std": agg["cv_mae_std"],
+            "cv_rmse_mean": agg["cv_rmse_mean"],
+            "cv_bias": agg["bias_prediction_minus_actual"],
+            "cv_skill": agg.get("skill_vs_persistence"),
+        })
+        key = (agg["cv_mae_mean"], agg["cv_rmse_mean"])
+        if best_key is None or key < best_key:
+            best_key = key
+            best_cfg = cfg
+            best_fold_rows = fold_rows
+            best_oof_y = all_y
+            best_oof_p = all_p
+            best_cv_summary = agg
 
-    fitted = {}
-    test_candidates = {}
+    tuning_results.sort(key=lambda r: (r["cv_mae_mean"], r["cv_rmse_mean"]))
+    best_model = _build_decision_tree(best_cfg)
+    best_model.fit(x_dev, y_dev)
+    tree_est = _extract_tree(best_model)
+    tree_rules = export_text(tree_est, feature_names=list(x.columns), decimals=2)
+
     test_y_arr = y_test.to_numpy()
     test_base_arr = b_test.to_numpy()
     pers_test_mae = float(mean_absolute_error(test_y_arr, test_base_arr))
-    for name, template in candidates.items():
-        if template is None:
-            pred = test_base_arr
-        else:
-            mdl = clone(template)
-            mdl.fit(x_dev, y_dev)
-            fitted[name] = mdl
-            pred = mdl.predict(x_test)
-        pred = np.clip(pred, 0.0, cap)
-        test_candidates[name] = metrics(test_y_arr, pred, target, persistence_mae=pers_test_mae)
+    best_test_pred = np.clip(best_model.predict(x_test), 0.0, cap)
+    best_test_metrics = metrics(test_y_arr, best_test_pred, target, persistence_mae=pers_test_mae)
 
-    best_model = fitted.get(best)
-    best_test_pred = test_base_arr if best_model is None else np.clip(best_model.predict(x_test), 0.0, cap)
-    radius, q_low, q_high = _conformal_quantiles(oof_residuals[best], alpha=CONFORMAL_ALPHA)
+    oof_residuals = best_oof_y - best_oof_p
+    radius, q_low, q_high = _conformal_quantiles(oof_residuals, alpha=CONFORMAL_ALPHA)
 
     # Select interval mode strictly from out-of-fold CV residuals (no Test peeking).
     oof_sym_width = 2.0 * radius
@@ -410,8 +403,13 @@ def train_forecast(hourly: pd.DataFrame, target: str) -> dict:
 
     return {
         "target": target,
-        "model_name": best,
+        "model_name": "decision_tree",
         "model": best_model,
+        "best_params": best_cfg,
+        "tree_depth": int(tree_est.get_depth()),
+        "tree_leaves": int(tree_est.get_n_leaves()),
+        "tree_rules": tree_rules,
+        "tuning_results": tuning_results,
         "features": list(x.columns),
         "radius": radius,
         "q_low": q_low,
@@ -434,10 +432,10 @@ def train_forecast(hourly: pd.DataFrame, target: str) -> dict:
                 "test_winkler": asym_winkler,
             },
         },
-        "validation": cv_summary,
-        "cv_folds": cv_folds_report,
-        "test": metrics(test_y_arr, best_test_pred, target, persistence_mae=pers_test_mae),
-        "test_candidates": test_candidates,
+        "validation": {"decision_tree": best_cv_summary},
+        "cv_folds": {"decision_tree": best_fold_rows},
+        "test": best_test_metrics,
+        "test_candidates": {"decision_tree": best_test_metrics},
         "test_by_month": by_month,
         "test_by_hour_block": by_hour,
         "test_by_level": by_level,

@@ -21,13 +21,7 @@ PARAMETER_LABELS = {
 }
 
 MODEL_LABELS = {
-    "persistence": "Giữ nguyên (Persistence)",
-    "ridge": "Ridge (L2)",
-    "elastic": "ElasticNet (L1+L2)",
-    "huber": "Huber (Robust)",
-    "linear": "Hồi quy tuyến tính (Linear)",
-    "random_forest": "Random Forest",
-    "hist_gb": "HistGradientBoosting (L1)",
+    "decision_tree": "Decision Tree (Cây quyết định)",
 }
 
 
@@ -413,13 +407,31 @@ class AirQualityViewModel:
                 })
 
         fi_rows = [
-            {"Đặc trưng": item["feature"], "Trọng số": round(float(item["value"]), 3), "Độ lớn": round(float(item["abs_value"]), 3)}
+            {"Đặc trưng": item["feature"], "Độ quan trọng": round(float(item["abs_value"]), 4)}
             for item in info.get("feature_importance", [])
+        ]
+        tuning_rows = [
+            {
+                "criterion": r["criterion"],
+                "max_depth": r["max_depth"],
+                "min_samples_leaf": r["min_samples_leaf"],
+                "use_imputer": "Có" if r["use_imputer"] else "Không (NaN gốc)",
+                "CV MAE": round(float(r["cv_mae_mean"]), 2),
+                "CV RMSE": round(float(r["cv_rmse_mean"]), 2),
+                "CV Bias": round(float(r["cv_bias"]), 2),
+                "CV Skill": round(float(r["cv_skill"]), 3) if r.get("cv_skill") is not None else None,
+            }
+            for r in info.get("tuning_results", [])
         ]
         monthly_df = _strat_df("test_by_month", "Tháng")
         return {
             "model_name": best,
             "model_label": MODEL_LABELS.get(best, best),
+            "best_params": info.get("best_params", {}),
+            "tree_depth": info.get("tree_depth"),
+            "tree_leaves": info.get("tree_leaves"),
+            "tree_rules": info.get("tree_rules", ""),
+            "tuning_table": pd.DataFrame(tuning_rows),
             "interval_mode": info.get("interval_mode", "symmetric"),
             "radius": float(info["radius"]),
             "test_coverage": float(info["test_interval_coverage"]),

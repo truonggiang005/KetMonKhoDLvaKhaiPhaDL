@@ -8,6 +8,8 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from sklearn.cluster import KMeans
+from sklearn.tree import DecisionTreeRegressor
 
 from aqsystem.model import (
     POLLUTANTS,
@@ -161,11 +163,17 @@ class ModelAndServiceTests(unittest.TestCase):
         df.loc[df.index[390], "o3"] = np.nan
         for target in ("pm25", "vn_aqi"):
             bundle = train_forecast(df, target)
-            self.assertIn(bundle["model_name"], bundle["validation"])
+            self.assertEqual(bundle["model_name"], "decision_tree")
+            self.assertEqual(list(bundle["validation"].keys()), ["decision_tree"])
+            self.assertEqual(list(bundle["test_candidates"].keys()), ["decision_tree"])
+            mdl = bundle["model"]
+            tree_est = mdl.steps[-1][1] if hasattr(mdl, "steps") else mdl
+            self.assertIsInstance(tree_est, DecisionTreeRegressor)
+            self.assertIn("tree_rules", bundle)
             self.assertIn(bundle["interval_mode"], ("symmetric", "asymmetric"))
             self.assertGreaterEqual(bundle["test_interval_coverage"], 0.0)
             self.assertLessEqual(bundle["test_interval_coverage"], 1.0)
-            self.assertGreater(len(bundle["cv_folds"][bundle["model_name"]]), 0)
+            self.assertGreater(len(bundle["cv_folds"]["decision_tree"]), 0)
             if target == "vn_aqi":
                 self.assertIn("above_100", bundle["test"])
                 self.assertIn("above_150", bundle["test"])
@@ -176,6 +184,7 @@ class ModelAndServiceTests(unittest.TestCase):
             self.assertLessEqual(pred["value"], pred["upper"])
 
         cl = train_clusters(df)
+        self.assertIsInstance(cl["model"], KMeans)
         self.assertEqual(cl["transform"], "log1p")
         self.assertGreaterEqual(cl["k"], 2)
         self.assertIn(cl["k"], cl["metrics_by_k"])
