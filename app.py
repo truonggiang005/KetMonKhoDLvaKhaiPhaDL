@@ -94,10 +94,7 @@ def _tab_forecast(vm: AirQualityViewModel):
     st.divider()
     st.subheader(f"Đánh giá mô hình ({ev['model_label']})")
     sp = ev["splits"]
-    bp = ev.get("best_params", {})
     st.caption(f"Chiến lược: {sp.get('cv_strategy', '')} ({sp.get('n_folds', 0)} folds, purge {sp.get('purge_hours', 24)}h) · "
-               f"Cấu hình Decision Tree: criterion={bp.get('criterion')}, depth={ev.get('tree_depth')}/{bp.get('max_depth')}, "
-               f"min_leaf={bp.get('min_samples_leaf')}, leaves={ev.get('tree_leaves')}, imputer={bp.get('use_imputer')} · "
                f"Train={sp.get('train_n', 0):,} · Test={sp.get('test_n', 0):,} (từ {vm.format_iso_time(sp.get('test_start'))}) · "
                f"Bao phủ khoảng Test={ev['test_coverage']:.1%} (độ rộng TB {ev['test_mean_width']:.1f}).")
     st.dataframe(ev["model_comparison"], hide_index=True, width="stretch")
@@ -105,10 +102,7 @@ def _tab_forecast(vm: AirQualityViewModel):
     c_l.bar_chart(ev["mae_chart"])
     if not ev["monthly_chart"].empty:
         c_r.bar_chart(ev["monthly_chart"])
-    with st.expander("Tối ưu siêu tham số Decision Tree, CV theo fold, Conformal & phân tầng"):
-        if not ev["tuning_table"].empty:
-            st.write("**Kết quả chọn siêu tham số Decision Tree trên CV**")
-            st.dataframe(ev["tuning_table"], hide_index=True, width="stretch")
+    with st.expander("Kiểm định chéo theo fold, Conformal & phân tầng"):
         st.write("**Khoảng dự báo Conformal (90%)**")
         st.dataframe(ev["interval_table"], hide_index=True, width="stretch")
         st.write("**Kết quả từng fold CV**")
@@ -121,9 +115,7 @@ def _tab_forecast(vm: AirQualityViewModel):
         st.dataframe(ev["level_table"], hide_index=True, width="stretch")
         if not ev["monthly_table"].empty:
             st.dataframe(ev["monthly_table"], hide_index=True, width="stretch")
-    with st.expander("Luật cây quyết định, độ quan trọng đặc trưng & JSON gốc"):
-        if ev.get("tree_rules"):
-            st.code(ev["tree_rules"], language="text")
+    with st.expander("Độ quan trọng đặc trưng & JSON gốc"):
         if not ev["feature_importance"].empty:
             st.dataframe(ev["feature_importance"], hide_index=True, width="stretch")
         st.write(f"Tổng số đặc trưng ({len(ev['features'])}): " + ", ".join(f"`{f}`" for f in ev["features"]))
@@ -193,8 +185,7 @@ def main():
     except (OSError, ValueError) as exc:
         st.error(f"Không đọc được dữ liệu. Xem README. Chi tiết: {exc}")
         return
-    st.caption(f"OpenAQ · Trạm {vm.metadata['location_id']} · Mô hình: Decision Tree (dự báo +24h) & K-Means (phân cụm) · "
-               "Dữ liệu hồi cứu, chưa gồm khí tượng; không phải cảnh báo chính thức.")
+    st.caption(f"OpenAQ · Trạm {vm.metadata['location_id']} · Dữ liệu hồi cứu, chưa gồm khí tượng; không phải cảnh báo chính thức.")
     t1, t2, t3, t4 = st.tabs(["Dữ liệu & QA", "Dự báo +24h", "Phân cụm", "Hệ thống"])
     with t1:
         _tab_data(vm)
