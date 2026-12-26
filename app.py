@@ -24,6 +24,8 @@ def _tab_data(vm: AirQualityViewModel):
               delta_color="off", delta_arrow="off")
     c4.metric("Cụm K-Means", str(snap["cluster_k"] or "—"), f"PM2.5: {snap['pm25_model'] or '—'}",
               delta_color="off", delta_arrow="off")
+    if snap["vn_aqi"].get("health_advisory"):
+        st.caption(f"Khuyến nghị sức khỏe tham khảo (VN_AQI {snap['vn_aqi']['category']}): {snap['vn_aqi']['health_advisory']}")
 
     col_p, col_d = st.columns(2)
     param = col_p.selectbox("Thông số", [*POLLUTANTS, "vn_aqi"], format_func=lambda p: PARAMETER_LABELS[p])
@@ -66,10 +68,22 @@ def _tab_forecast(vm: AirQualityViewModel):
         else:
             c3.metric("Thực tế +24h", f"{d['actual_value']:.1f} {unit}" if d["actual_value"] is not None else "Chưa có")
         c4.metric("Bao phủ Test", f"{d['test_coverage']:.1%}", MODEL_LABELS.get(d["model"], d["model"]), delta_color="off", delta_arrow="off")
+        if d.get("health_advisory"):
+            st.info(f"Khuyến nghị sức khỏe tham khảo ({category(d['value'])}): {d['health_advisory']}")
         if d["actual_value"] is not None:
             st.caption(f"Đối chiếu hồi cứu: Gốc = {d['origin_value']:.1f} · Thực tế +24h = {d['actual_value']:.1f} · "
                        f"Sai số (DB−TT) = {d['error']:+.1f} · Trong khoảng: {'Có' if d['in_interval'] else 'Không'}.")
         st.line_chart(d["history"])
+        if target == "vn_aqi":
+            clf_info = vm.classifier_details()
+            reg = vm.regime_prediction(origin)
+            if clf_info and "test" in clf_info and reg:
+                with st.expander("Phân lớp chế độ ô nhiễm +24h (RandomForestClassifier)"):
+                    t_ = clf_info["test"]
+                    st.write(f"Dự báo mức: **{reg['regime']}** · Accuracy Test: **{t_['accuracy']:.1%}** · "
+                             f"F1 (weighted): **{t_['f1_weighted']:.3f}** · F1 (macro): **{t_['f1_macro']:.3f}**")
+                    st.write({k: f"{v:.1%}" for k, v in reg["probabilities"].items()})
+                    st.dataframe(clf_info["confusion_matrix"], width="stretch")
 
         with st.expander("Kịch bản giả lập (+24h)"):
             st.caption("Để trống nếu muốn giữ nguyên trạng thái thiếu dữ liệu (imputer của mô hình tự xử lý).")
@@ -133,7 +147,11 @@ def _tab_cluster(vm: AirQualityViewModel):
     c3.metric("Phương sai PCA 2D", f"{sum(cd['pca_variance']):.1%}")
     p_col, s_col = st.columns([1.4, 1])
     p_col.scatter_chart(cd["plot"], x="PC1", y="PC2", color="cluster")
+    s_col.caption("Silhouette theo K")
     s_col.bar_chart(cd["scores_chart"])
+    if not cd["elbow_chart"].empty:
+        s_col.caption("Elbow — Inertia (WCSS) theo K")
+        s_col.line_chart(cd["elbow_chart"])
     st.dataframe(cd["summary"], hide_index=True, width="stretch")
     st.write("**Trung bình từng cụm (µg/m³)**")
     st.dataframe(cd["profiles"], width="stretch")

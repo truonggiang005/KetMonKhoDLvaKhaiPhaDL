@@ -209,3 +209,29 @@ def category(value: float) -> str:
         if round(value) <= ceiling:
             return label
     return "Chưa đủ dữ liệu"
+
+
+def aqi_regime(value: float) -> str:
+    """Group VN_AQI into three balanced regimes for +24h classification."""
+    if not np.isfinite(value):
+        return "Chưa đủ dữ liệu"
+    rounded = round(value)
+    if rounded <= 50:
+        return "Tốt"
+    if rounded <= 100:
+        return "Trung bình"
+    return "Kém trở lên"
+
+
+def health_advisory(value: float) -> str:
+    """Reference health guidance by VN_AQI level (not an official alert)."""
+    label = category(value)
+    guidance = {
+        "Tốt": "Chất lượng không khí tốt; phù hợp cho các hoạt động ngoài trời bình thường.",
+        "Trung bình": "Nhóm nhạy cảm nên lưu ý theo dõi nếu hoạt động ngoài trời kéo dài.",
+        "Kém": "Nhóm nhạy cảm (trẻ em, người cao tuổi, bệnh hô hấp/tim mạch) nên giảm vận động mạnh ngoài trời.",
+        "Xấu": "Mọi người nên hạn chế hoạt động ngoài trời kéo dài; cân nhắc đeo khẩu trang lọc bụi mịn.",
+        "Rất xấu": "Nên hạn chế tối đa ra ngoài; đóng cửa sổ và ưu tiên sinh hoạt trong nhà.",
+        "Nguy hại": "Tránh hoàn toàn hoạt động ngoài trời và theo dõi sát khuyến cáo chính thức của cơ quan chức năng.",
+    }
+    return guidance.get(label, "Chưa đủ dữ liệu để đưa ra khuyến nghị tham khảo.")

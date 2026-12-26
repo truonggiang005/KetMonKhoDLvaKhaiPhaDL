@@ -7,8 +7,16 @@ import joblib
 import numpy as np
 import pandas as pd
 
-from .model import LOCAL_TZ, POLLUTANTS, category, dominant_pollutant, hourly_aqi, load_observations
-from .services import HORIZON, classify_cluster, predict_at, retrain_pipeline
+from .model import (
+    LOCAL_TZ,
+    POLLUTANTS,
+    category,
+    dominant_pollutant,
+    health_advisory,
+    hourly_aqi,
+    load_observations,
+)
+from .services import HORIZON, classify_cluster, predict_at, predict_regime, retrain_pipeline
 
 PARAMETER_LABELS = {
     "pm25": "PM2.5 (µg/m³)",
@@ -103,7 +111,33 @@ class AirQualityViewModel:
             "in_interval": (result["lower"] <= actual <= result["upper"]) if actual is not None else None,
             "origin_values": origin_values,
             "missing_origin_pollutants": missing,
+            "health_advisory": health_advisory(result["value"]) if target == "vn_aqi" else None,
             "history": history.sort_index(),
+        }
+
+    def regime_prediction(self, origin: pd.Timestamp) -> dict | None:
+        path = self.artifacts / "rf_classifier.joblib"
+        if not path.exists() or "model_name" not in self.report.get("classifier", {}):
+            return None
+        bundle = joblib.load(path)
+        return predict_regime(bundle, self.hourly, origin)
+
+    def classifier_details(self) -> dict | None:
+        info = self.report.get("classifier")
+        if not info or "unavailable" in info:
+            return info
+        test_info = info.get("test", {})
+        labels = test_info.get("labels", [])
+        cm = test_info.get("confusion_matrix", [])
+        cm_df = pd.DataFrame(cm, index=[f"Thực tế: {l}" for l in labels], columns=[f"Dự báo: {l}" for l in labels]) if cm else pd.DataFrame()
+        return {
+            "cv": info.get("cv", {}),
+            "test": test_info,
+            "confusion_matrix": cm_df,
+            "feature_importance": pd.DataFrame([
+                {"Đặc trưng": x["feature"], "Độ quan trọng": round(float(x["abs_value"]), 4)}
+                for x in info.get("feature_importance", [])
+            ]),
         }
 
     def scenario(self, target: str, origin: pd.Timestamp, values: dict) -> float:
@@ -169,14 +203,17 @@ class AirQualityViewModel:
 
         k_rows = []
         for k, m in sorted(bundle.get("metrics_by_k", {}).items(), key=lambda item: int(item[0])):
-            k_rows.append({
+            row = {
                 "K": int(k),
                 "Silhouette": round(float(m["silhouette"]), 4),
                 "Calinski-Harabasz": round(float(m["calinski_harabasz"]), 1),
                 "Davies-Bouldin": round(float(m["davies_bouldin"]), 3),
                 "ARI (ổn định)": round(float(m["seed_stability_ari"]), 4),
                 "Cụm nhỏ nhất (%)": round(float(m["min_cluster_pct"]), 1),
-            })
+            }
+            if "inertia" in m:
+                row["Inertia (WCSS)"] = round(float(m["inertia"]), 1)
+            k_rows.append(row)
         k_df = pd.DataFrame(k_rows)
         return {
             "k": int(bundle["k"]),
@@ -190,6 +227,7 @@ class AirQualityViewModel:
             "pca_variance": bundle["pca_variance"],
             "metrics_by_k": k_df,
             "scores_chart": k_df.set_index("K")[["Silhouette"]] if not k_df.empty else pd.DataFrame(),
+            "elbow_chart": k_df.set_index("K")[["Inertia (WCSS)"]] if ("Inertia (WCSS)" in k_df.columns) else pd.DataFrame(),
         }
 
     def cluster_comparison(self, cluster_id: int, values: dict) -> pd.DataFrame | None:
@@ -240,6 +278,7 @@ class AirQualityViewModel:
         pm25 = _latest(self.hourly["pm25"])
         aqi = _latest(self.aqi)
         aqi["category"] = category(aqi["value"]) if aqi["value"] is not None else "Chưa đủ dữ liệu"
+        aqi["health_advisory"] = health_advisory(aqi["value"]) if aqi["value"] is not None else ""
         grid_hours = int(self.metadata["grid_hours"])
         observed_hours = int(self.metadata["observed_hours"])
         return {

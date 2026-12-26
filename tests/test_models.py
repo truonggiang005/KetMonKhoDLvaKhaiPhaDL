@@ -11,8 +11,10 @@ import pandas as pd
 
 from aqsystem.model import (
     POLLUTANTS,
+    aqi_regime,
     category,
     dominant_pollutant,
+    health_advisory,
     hourly_aqi,
     load_observations,
     nowcast,
@@ -24,8 +26,10 @@ from aqsystem.services import (
     classify_cluster,
     feature_frame,
     predict_at,
+    predict_regime,
     purged_expanding_folds,
     retrain_pipeline,
+    train_classifier,
     train_clusters,
     train_forecast,
 )
@@ -116,6 +120,10 @@ class ModelAndServiceTests(unittest.TestCase):
         self.assertEqual(category(250.0), "Rất xấu")
         self.assertEqual(category(350.0), "Nguy hại")
         self.assertEqual(category(np.nan), "Chưa đủ dữ liệu")
+        self.assertEqual(aqi_regime(40), "Tốt")
+        self.assertEqual(aqi_regime(80), "Trung bình")
+        self.assertEqual(aqi_regime(120), "Kém trở lên")
+        self.assertIn("ngoài trời", health_advisory(40))
 
     def test_qa_report_flags_flatlines_and_extremes(self):
         df = _synthetic_hourly(20)
@@ -179,6 +187,11 @@ class ModelAndServiceTests(unittest.TestCase):
         self.assertEqual(cl["transform"], "log1p")
         self.assertGreaterEqual(cl["k"], 2)
         self.assertIn(cl["k"], cl["metrics_by_k"])
+        self.assertIn("inertia", cl["metrics_by_k"][cl["k"]])
+        clf_bundle = train_classifier(df)
+        self.assertEqual(clf_bundle["model_name"], "random_forest_classifier")
+        reg = predict_regime(clf_bundle, df, df.index[410])
+        self.assertIn(reg["regime"], clf_bundle["classes"])
         sample = {p: 20.0 for p in POLLUTANTS}
         cid = classify_cluster(cl, sample)
         self.assertIn(cid, cl["profiles"].index)

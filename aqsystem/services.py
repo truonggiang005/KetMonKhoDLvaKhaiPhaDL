@@ -9,23 +9,27 @@ import pandas as pd
 from sklearn.base import clone
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
-from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestRegressor
+from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestClassifier, RandomForestRegressor
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import ElasticNet, HuberRegressor, Ridge
 from sklearn.metrics import (
+    accuracy_score,
     adjusted_rand_score,
     calinski_harabasz_score,
+    confusion_matrix,
     davies_bouldin_score,
     mean_absolute_error,
     mean_squared_error,
     median_absolute_error,
+    precision_recall_fscore_support,
     r2_score,
     silhouette_score,
 )
+from sklearn.model_selection import TimeSeriesSplit
 from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 
-from .model import LOCAL_TZ, POLLUTANTS, dominant_pollutant, hourly_aqi, load_observations, nowcast
+from .model import LOCAL_TZ, POLLUTANTS, aqi_regime, dominant_pollutant, hourly_aqi, load_observations, nowcast
 
 HORIZON = pd.Timedelta(24, unit="h")
 CONFORMAL_ALPHA = 0.10
@@ -144,18 +148,20 @@ def purged_expanding_folds(
     min_train_frac: float = 0.35,
     horizon: pd.Timedelta = HORIZON,
 ) -> list[tuple[np.ndarray, np.ndarray]]:
-    """Create expanding temporal CV folds with strict ``horizon`` purge gap."""
+    """Create expanding temporal CV folds using sklearn TimeSeriesSplit with >= horizon gap."""
     n = len(index)
-    start = int(n * min_train_frac)
-    edges = np.linspace(start, n, n_folds + 1, dtype=int)
+    gap_rows = max(1, int(horizon.total_seconds() // 3600))
     folds = []
-    for i in range(n_folds):
-        val_start = index[edges[i]]
-        val_end = index[edges[i + 1] - 1] if i + 1 < n_folds else index[-1]
-        tr_mask = np.asarray(index < (val_start - horizon))
-        va_mask = np.asarray((index >= val_start) & (index <= val_end))
-        if tr_mask.sum() >= 20 and va_mask.sum() >= 5:
-            folds.append((tr_mask, va_mask))
+    if n >= (n_folds + 1) * 20 + gap_rows:
+        tss = TimeSeriesSplit(n_splits=n_folds, gap=gap_rows)
+        for tr_idx, va_idx in tss.split(index):
+            tr_idx = tr_idx[index[tr_idx] < (index[va_idx[0]] - horizon)]
+            if len(tr_idx) >= 20 and len(va_idx) >= 5:
+                tr_mask = np.zeros(n, dtype=bool)
+                va_mask = np.zeros(n, dtype=bool)
+                tr_mask[tr_idx] = True
+                va_mask[va_idx] = True
+                folds.append((tr_mask, va_mask))
     if not folds:
         cut = index[int(n * 0.7)]
         tr_mask = np.asarray(index < (cut - horizon))
@@ -445,7 +451,7 @@ def train_forecast(hourly: pd.DataFrame, target: str) -> dict:
         "test_interval_mean_width": float(np.mean(test_hi - test_lo)),
         "feature_importance": _extract_feature_importance(best_model, list(x.columns)),
         "splits": {
-            "cv_strategy": "purged_expanding_window",
+            "cv_strategy": "TimeSeriesSplit_gap_24h",
             "n_folds": len(folds),
             "purge_hours": int(HORIZON.total_seconds() // 3600),
             "train_n": int(dev_mask.sum()),
@@ -514,6 +520,7 @@ def train_clusters(hourly: pd.DataFrame) -> dict:
         scores[k] = sil
         metrics_by_k[k] = {
             "silhouette": sil,
+            "inertia": float(km.inertia_),
             "calinski_harabasz": ch,
             "davies_bouldin": db,
             "seed_stability_ari": ari,
@@ -582,6 +589,110 @@ def classify_cluster(bundle: dict, values: dict) -> int:
     return int(bundle["model"].predict(bundle["scaler"].transform(transformed))[0])
 
 
+def train_classifier(hourly: pd.DataFrame) -> dict:
+    """Train RandomForestClassifier to predict +24h VN_AQI pollution regime."""
+    x = feature_frame(hourly, target="vn_aqi")
+    aqi = hourly_aqi(hourly)
+    y_num = aqi.shift(-24)
+    valid = aqi.notna() & y_num.notna()
+    x, y = x.loc[valid], y_num.loc[valid].map(aqi_regime)
+    if len(x) < 40 or y.nunique() < 2:
+        raise ValueError("Insufficient valid VN_AQI regime samples for classification")
+
+    cut_test = x.index[int(len(x) * 0.82)]
+    dev_mask = np.asarray(x.index < cut_test - HORIZON)
+    test_mask = np.asarray(x.index >= cut_test)
+    if dev_mask.sum() < 25 or test_mask.sum() < 5:
+        raise ValueError("Insufficient samples after 24-hour purge gap")
+    x_dev, y_dev = x.loc[dev_mask], y.loc[dev_mask]
+    x_test, y_test = x.loc[test_mask], y.loc[test_mask]
+    folds = purged_expanding_folds(x_dev.index, n_folds=4, horizon=HORIZON)
+    if not folds:
+        raise ValueError("Insufficient observations for TimeSeriesSplit classification CV")
+
+    template = make_pipeline(
+        SimpleImputer(strategy="median", keep_empty_features=True),
+        RandomForestClassifier(
+            n_estimators=150,
+            max_depth=10,
+            min_samples_leaf=5,
+            class_weight="balanced",
+            random_state=42,
+            n_jobs=1,
+        ),
+    )
+    cv_accs, cv_f1w, cv_f1m = [], [], []
+    for tr_m, va_m in folds:
+        mdl = clone(template)
+        mdl.fit(x_dev.iloc[tr_m], y_dev.iloc[tr_m])
+        pred = mdl.predict(x_dev.iloc[va_m])
+        y_va = y_dev.iloc[va_m].to_numpy()
+        cv_accs.append(float(accuracy_score(y_va, pred)))
+        _, _, f1w, _ = precision_recall_fscore_support(y_va, pred, average="weighted", zero_division=0)
+        _, _, f1m, _ = precision_recall_fscore_support(y_va, pred, average="macro", zero_division=0)
+        cv_f1w.append(float(f1w))
+        cv_f1m.append(float(f1m))
+
+    model = clone(template)
+    model.fit(x_dev, y_dev)
+    test_pred = model.predict(x_test)
+    test_y = y_test.to_numpy()
+    order = [lbl for lbl in ("Tốt", "Trung bình", "Kém trở lên") if lbl in (set(test_y) | set(test_pred) | set(y_dev))]
+    prec_w, rec_w, f1_w, _ = precision_recall_fscore_support(test_y, test_pred, average="weighted", zero_division=0)
+    prec_m, rec_m, f1_m, _ = precision_recall_fscore_support(test_y, test_pred, average="macro", zero_division=0)
+    cm = confusion_matrix(test_y, test_pred, labels=order).tolist()
+
+    return {
+        "model_name": "random_forest_classifier",
+        "model": model,
+        "features": list(x.columns),
+        "classes": order,
+        "cv": {
+            "n_folds": len(folds),
+            "accuracy_mean": float(np.mean(cv_accs)),
+            "f1_weighted_mean": float(np.mean(cv_f1w)),
+            "f1_macro_mean": float(np.mean(cv_f1m)),
+        },
+        "test": {
+            "n": int(len(test_y)),
+            "accuracy": float(accuracy_score(test_y, test_pred)),
+            "precision_weighted": float(prec_w),
+            "recall_weighted": float(rec_w),
+            "f1_weighted": float(f1_w),
+            "precision_macro": float(prec_m),
+            "recall_macro": float(rec_m),
+            "f1_macro": float(f1_m),
+            "confusion_matrix": cm,
+            "labels": order,
+        },
+        "feature_importance": _extract_feature_importance(model, list(x.columns)),
+        "splits": {
+            "cv_strategy": "TimeSeriesSplit_gap_24h",
+            "n_folds": len(folds),
+            "train_n": int(dev_mask.sum()),
+            "test_n": int(test_mask.sum()),
+            "test_start": str(cut_test),
+        },
+    }
+
+
+def predict_regime(bundle: dict, hourly: pd.DataFrame, origin: pd.Timestamp) -> dict:
+    """Predict +24h VN_AQI pollution regime and class probabilities."""
+    x = feature_frame(hourly, target="vn_aqi")
+    if origin not in x.index:
+        raise ValueError("Origin not in hourly grid")
+    row = x.loc[[origin], bundle["features"]]
+    model = bundle["model"]
+    label = str(model.predict(row)[0])
+    probs = model.predict_proba(row)[0]
+    classes = list(model.steps[-1][1].classes_) if hasattr(model, "steps") else list(model.classes_)
+    return {
+        "regime": label,
+        "probabilities": {str(c): float(p) for c, p in zip(classes, probs)},
+        "target_time": origin + HORIZON,
+    }
+
+
 def save_bundle(bundle: dict, path: Path):
     path.parent.mkdir(parents=True, exist_ok=True)
     joblib.dump(bundle, path)
@@ -608,6 +719,12 @@ def retrain_pipeline(raw_dir: Path = Path("data/raw"), out_dir: Path = Path("art
             continue
         save_bundle(bundle, out_dir / f"{target}.joblib")
         report["forecasts"][target] = report_bundle(bundle)
+    try:
+        clf_bundle = train_classifier(hourly)
+        save_bundle(clf_bundle, out_dir / "rf_classifier.joblib")
+        report["classifier"] = report_bundle(clf_bundle)
+    except ValueError as exc:
+        report["classifier"] = {"unavailable": str(exc)}
     try:
         clusters = train_clusters(hourly)
         save_bundle(clusters, out_dir / "clusters.joblib")
