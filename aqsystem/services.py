@@ -9,9 +9,8 @@ import pandas as pd
 from sklearn.base import clone
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
-from sklearn.ensemble import HistGradientBoostingRegressor, RandomForestClassifier, RandomForestRegressor
+from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
 from sklearn.impute import SimpleImputer
-from sklearn.linear_model import ElasticNet, HuberRegressor, Ridge
 from sklearn.metrics import (
     accuracy_score,
     adjusted_rand_score,
@@ -171,44 +170,17 @@ def purged_expanding_folds(
     return folds
 
 
-def _candidate_models() -> dict:
-    return {
-        "persistence": None,
-        "ridge": make_pipeline(
-            SimpleImputer(strategy="median", keep_empty_features=True),
-            StandardScaler(),
-            Ridge(alpha=500.0),
-        ),
-        "elastic": make_pipeline(
-            SimpleImputer(strategy="median", keep_empty_features=True),
-            StandardScaler(),
-            ElasticNet(alpha=0.5, l1_ratio=0.3, max_iter=3000),
-        ),
-        "huber": make_pipeline(
-            SimpleImputer(strategy="median", keep_empty_features=True),
-            StandardScaler(),
-            HuberRegressor(alpha=20.0, max_iter=500),
-        ),
-        "random_forest": make_pipeline(
-            SimpleImputer(strategy="median", keep_empty_features=True),
-            RandomForestRegressor(
-                n_estimators=150,
-                max_depth=10,
-                min_samples_leaf=10,
-                random_state=42,
-                n_jobs=1,
-            ),
-        ),
-        "hist_gb": HistGradientBoostingRegressor(
-            loss="absolute_error",
-            max_iter=150,
-            learning_rate=0.04,
-            max_leaf_nodes=23,
-            min_samples_leaf=30,
-            l2_regularization=2.0,
+def _forecast_model():
+    return make_pipeline(
+        SimpleImputer(strategy="median", keep_empty_features=True),
+        RandomForestRegressor(
+            n_estimators=150,
+            max_depth=10,
+            min_samples_leaf=10,
             random_state=42,
+            n_jobs=1,
         ),
-    }
+    )
 
 
 def _conformal_quantiles(residuals: np.ndarray, alpha: float = CONFORMAL_ALPHA) -> tuple[float, float, float]:
@@ -227,18 +199,13 @@ def _extract_feature_importance(model, feature_names: list[str]) -> list[dict]:
     if model is None:
         return []
     estimator = model.steps[-1][1] if hasattr(model, "steps") else model
-    scores = None
-    kind = None
-    if hasattr(estimator, "coef_"):
-        scores = np.asarray(estimator.coef_, dtype=float)
-        kind = "standardized_coef"
-    elif hasattr(estimator, "feature_importances_"):
-        scores = np.asarray(estimator.feature_importances_, dtype=float)
-        kind = "impurity_importance"
-    if scores is None or len(scores) != len(feature_names):
+    if not hasattr(estimator, "feature_importances_"):
+        return []
+    scores = np.asarray(estimator.feature_importances_, dtype=float)
+    if len(scores) != len(feature_names):
         return []
     pairs = [
-        {"feature": name, "value": float(val), "abs_value": float(abs(val)), "kind": kind}
+        {"feature": name, "value": float(val), "abs_value": float(abs(val)), "kind": "impurity_importance"}
         for name, val in zip(feature_names, scores)
     ]
     pairs.sort(key=lambda item: item["abs_value"], reverse=True)
@@ -288,13 +255,13 @@ def _stratified_test_metrics(
 
 
 def train_forecast(hourly: pd.DataFrame, target: str) -> dict:
-    """Select best model via purged expanding CV and calibrate conformal intervals."""
+    """Train RandomForestRegressor with purged expanding CV and calibrate conformal intervals."""
     if target not in ("pm25", "vn_aqi"):
         raise ValueError("Unknown target")
     x = feature_frame(hourly, target=target)
     series = hourly["pm25"] if target == "pm25" else hourly_aqi(hourly)
     y = series.shift(-24)
-    # Require observed origin and target for apples-to-apples persistence comparison.
+    # Require observed origin and target for valid +24h pairs and naive-change skill score.
     valid = series.notna() & y.notna()
     x, y, baseline = x.loc[valid], y.loc[valid], series.loc[valid]
     if len(x) < 40:
@@ -313,79 +280,54 @@ def train_forecast(hourly: pd.DataFrame, target: str) -> dict:
     if not folds:
         raise ValueError("Insufficient observations to construct purged CV folds")
 
-    candidates = _candidate_models()
-    cv_summary = {}
-    cv_folds_report = {}
-    oof_residuals = {}
-    oof_y_by_model = {}
-    oof_pred_by_model = {}
+    best = "random_forest"
+    template = _forecast_model()
+    fold_rows = []
+    y_parts, p_parts, b_parts = [], [], []
+    for fold_idx, (tr_m, va_m) in enumerate(folds, start=1):
+        mdl = clone(template)
+        mdl.fit(x_dev.iloc[tr_m], y_dev.iloc[tr_m])
+        pred = np.clip(mdl.predict(x_dev.iloc[va_m]), 0.0, cap)
+        y_va = y_dev.iloc[va_m].to_numpy()
+        b_va = b_dev.iloc[va_m].to_numpy()
+        p_mae = float(mean_absolute_error(y_va, b_va))
+        fm = metrics(y_va, pred, target, persistence_mae=p_mae)
+        fold_rows.append({
+            "fold": fold_idx,
+            "val_start": str(x_dev.index[va_m][0]),
+            "val_end": str(x_dev.index[va_m][-1]),
+            "train_n": int(tr_m.sum()),
+            "val_n": int(va_m.sum()),
+            "mae": fm["mae"],
+            "rmse": fm["rmse"],
+            "bias": fm["bias_prediction_minus_actual"],
+        })
+        y_parts.append(y_va)
+        p_parts.append(pred)
+        b_parts.append(b_va)
 
-    for name, template in candidates.items():
-        fold_rows = []
-        y_parts, p_parts = [], []
-        for fold_idx, (tr_m, va_m) in enumerate(folds, start=1):
-            if template is None:
-                pred = b_dev.iloc[va_m].to_numpy()
-            else:
-                mdl = clone(template)
-                mdl.fit(x_dev.iloc[tr_m], y_dev.iloc[tr_m])
-                pred = mdl.predict(x_dev.iloc[va_m])
-            pred = np.clip(pred, 0.0, cap)
-            y_va = y_dev.iloc[va_m].to_numpy()
-            b_va = b_dev.iloc[va_m].to_numpy()
-            p_mae = float(mean_absolute_error(y_va, b_va))
-            fm = metrics(y_va, pred, target, persistence_mae=p_mae)
-            fold_rows.append({
-                "fold": fold_idx,
-                "val_start": str(x_dev.index[va_m][0]),
-                "val_end": str(x_dev.index[va_m][-1]),
-                "train_n": int(tr_m.sum()),
-                "val_n": int(va_m.sum()),
-                "mae": fm["mae"],
-                "rmse": fm["rmse"],
-                "bias": fm["bias_prediction_minus_actual"],
-            })
-            y_parts.append(y_va)
-            p_parts.append(pred)
+    all_y = np.concatenate(y_parts)
+    all_p = np.concatenate(p_parts)
+    all_b = np.concatenate(b_parts)
+    oof_residuals = all_y - all_p
+    pers_oof_mae = float(mean_absolute_error(all_y, all_b))
+    agg = metrics(all_y, all_p, target, persistence_mae=pers_oof_mae)
+    agg["cv_mae_mean"] = float(np.mean([r["mae"] for r in fold_rows]))
+    agg["cv_mae_std"] = float(np.std([r["mae"] for r in fold_rows]))
+    agg["cv_rmse_mean"] = float(np.mean([r["rmse"] for r in fold_rows]))
+    cv_summary = {best: agg}
+    cv_folds_report = {best: fold_rows}
 
-        all_y = np.concatenate(y_parts)
-        all_p = np.concatenate(p_parts)
-        oof_y_by_model[name] = all_y
-        oof_pred_by_model[name] = all_p
-        oof_residuals[name] = all_y - all_p
-        cv_folds_report[name] = fold_rows
-        pers_oof_mae = float(mean_absolute_error(oof_y_by_model["persistence"], oof_pred_by_model["persistence"]))
-        agg = metrics(all_y, all_p, target, persistence_mae=pers_oof_mae)
-        agg["cv_mae_mean"] = float(np.mean([r["mae"] for r in fold_rows]))
-        agg["cv_mae_std"] = float(np.std([r["mae"] for r in fold_rows]))
-        agg["cv_rmse_mean"] = float(np.mean([r["rmse"] for r in fold_rows]))
-        cv_summary[name] = agg
-
-    # Strict model selection on purged CV ONLY (never peeking at held-out Test).
-    best = min(
-        cv_summary,
-        key=lambda name: (cv_summary[name]["cv_mae_mean"], cv_summary[name]["cv_rmse_mean"]),
-    )
-
-    fitted = {}
-    test_candidates = {}
+    best_model = clone(template)
+    best_model.fit(x_dev, y_dev)
     test_y_arr = y_test.to_numpy()
     test_base_arr = b_test.to_numpy()
     pers_test_mae = float(mean_absolute_error(test_y_arr, test_base_arr))
-    for name, template in candidates.items():
-        if template is None:
-            pred = test_base_arr
-        else:
-            mdl = clone(template)
-            mdl.fit(x_dev, y_dev)
-            fitted[name] = mdl
-            pred = mdl.predict(x_test)
-        pred = np.clip(pred, 0.0, cap)
-        test_candidates[name] = metrics(test_y_arr, pred, target, persistence_mae=pers_test_mae)
+    best_test_pred = np.clip(best_model.predict(x_test), 0.0, cap)
+    test_metrics = metrics(test_y_arr, best_test_pred, target, persistence_mae=pers_test_mae)
+    test_candidates = {best: test_metrics}
 
-    best_model = fitted.get(best)
-    best_test_pred = test_base_arr if best_model is None else np.clip(best_model.predict(x_test), 0.0, cap)
-    radius, q_low, q_high = _conformal_quantiles(oof_residuals[best], alpha=CONFORMAL_ALPHA)
+    radius, q_low, q_high = _conformal_quantiles(oof_residuals, alpha=CONFORMAL_ALPHA)
 
     # Select interval mode strictly from out-of-fold CV residuals (no Test peeking).
     oof_sym_width = 2.0 * radius
@@ -442,7 +384,7 @@ def train_forecast(hourly: pd.DataFrame, target: str) -> dict:
         },
         "validation": cv_summary,
         "cv_folds": cv_folds_report,
-        "test": metrics(test_y_arr, best_test_pred, target, persistence_mae=pers_test_mae),
+        "test": test_metrics,
         "test_candidates": test_candidates,
         "test_by_month": by_month,
         "test_by_hour_block": by_hour,
@@ -474,7 +416,7 @@ def predict_at(bundle: dict, hourly: pd.DataFrame, origin: pd.Timestamp) -> dict
     if not np.isfinite(baseline):
         raise ValueError("Insufficient observed data at origin")
     model = bundle["model"]
-    value = float(baseline if model is None else model.predict(x.loc[[origin], bundle["features"]])[0])
+    value = float(model.predict(x.loc[[origin], bundle["features"]])[0])
     cap = 500.0 if target == "vn_aqi" else None
     value = max(0.0, min(cap, value)) if cap is not None else max(0.0, value)
     if bundle.get("interval_mode") == "asymmetric" and "q_low" in bundle and "q_high" in bundle:

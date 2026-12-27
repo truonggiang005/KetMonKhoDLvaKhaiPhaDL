@@ -29,13 +29,8 @@ PARAMETER_LABELS = {
 }
 
 MODEL_LABELS = {
-    "persistence": "Giữ nguyên (Persistence)",
-    "ridge": "Ridge (L2)",
-    "elastic": "ElasticNet (L1+L2)",
-    "huber": "Huber (Robust)",
-    "linear": "Hồi quy tuyến tính (Linear)",
     "random_forest": "Random Forest",
-    "hist_gb": "HistGradientBoosting (L1)",
+    "random_forest_classifier": "Random Forest Classifier",
 }
 
 

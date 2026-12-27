@@ -169,7 +169,9 @@ class ModelAndServiceTests(unittest.TestCase):
         df.loc[df.index[390], "o3"] = np.nan
         for target in ("pm25", "vn_aqi"):
             bundle = train_forecast(df, target)
-            self.assertIn(bundle["model_name"], bundle["validation"])
+            self.assertEqual(bundle["model_name"], "random_forest")
+            self.assertEqual(list(bundle["validation"].keys()), ["random_forest"])
+            self.assertEqual(list(bundle["test_candidates"].keys()), ["random_forest"])
             self.assertIn(bundle["interval_mode"], ("symmetric", "asymmetric"))
             self.assertGreaterEqual(bundle["test_interval_coverage"], 0.0)
             self.assertLessEqual(bundle["test_interval_coverage"], 1.0)
